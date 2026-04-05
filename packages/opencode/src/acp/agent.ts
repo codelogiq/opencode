@@ -146,6 +146,7 @@ export namespace ACP {
       { optionId: "always", kind: "allow_always", name: "Always allow" },
       { optionId: "reject", kind: "reject_once", name: "Reject" },
     ]
+    private clientCapabilities: InitializeRequest["clientCapabilities"] | undefined
 
     constructor(connection: AgentSideConnection, config: ACPConfig) {
       this.connection = connection
@@ -261,6 +262,77 @@ export namespace ACP {
               }
             })
           this.permissionQueues.set(permission.sessionID, next)
+          return
+        }
+
+        case "question.asked": {
+          const request = event.properties
+          const session = this.sessionManager.tryGet(request.sessionID)
+          if (!session) return
+
+          // If the ACP client advertised elicitation support, relay the question
+          // via session/elicitation so the client can show a proper form UI.
+          if (this.clientCapabilities?.elicitation) {
+            try {
+              // Build an elicitation schema from the question(s).
+              // Each question becomes a property in the form.
+              const properties: Record<string, Record<string, unknown>> = {}
+              for (let i = 0; i < request.questions.length; i++) {
+                const q = request.questions[i]
+                if (q.options.length > 0) {
+                  properties[`q${i}`] = {
+                    type: "string",
+                    description: q.question,
+                    enum: q.options.map((o) => o.label),
+                    enumDescriptions: q.options.map((o) => o.description),
+                  }
+                } else {
+                  properties[`q${i}`] = {
+                    type: "string",
+                    description: q.question,
+                  }
+                }
+              }
+
+              const res = await this.connection.extMethod("session/elicitation", {
+                sessionId: session.id,
+                message: request.questions.map((q) => q.question).join("\n"),
+                schema: {
+                  type: "object",
+                  properties,
+                  required: Object.keys(properties),
+                },
+              })
+
+              const action = (res as any)?.action
+              if (action === "accept") {
+                const data = (res as any)?.data ?? {}
+                const answers = request.questions.map((_q, i) => {
+                  const val = data[`q${i}`]
+                  return val != null ? [String(val)] : []
+                })
+                await this.sdk.question.reply({
+                  requestID: request.id,
+                  answers,
+                })
+              } else {
+                await this.sdk.question.reject({ requestID: request.id })
+              }
+            } catch (error) {
+              log.error("failed to relay question via elicitation", {
+                error,
+                requestID: request.id,
+                sessionID: request.sessionID,
+              })
+              await this.sdk.question.reject({ requestID: request.id })
+            }
+          } else {
+            // Client doesn't support elicitation — reject so the tool doesn't hang
+            log.warn("question asked but client does not support elicitation, rejecting", {
+              requestID: request.id,
+            })
+            await this.sdk.question.reject({ requestID: request.id })
+          }
           return
         }
 
@@ -534,6 +606,7 @@ export namespace ACP {
 
     async initialize(params: InitializeRequest): Promise<InitializeResponse> {
       log.info("initialize", { protocolVersion: params.protocolVersion })
+      this.clientCapabilities = params.clientCapabilities
 
       const authMethod: AuthMethod = {
         description: "Run `opencode auth login` in the terminal",
